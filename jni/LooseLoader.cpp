@@ -3,6 +3,7 @@
 
 #include <android/log.h>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,7 +16,7 @@
 #include <unordered_set>
 #include <vector>
 
-MYMOD(net.aryan.gtasa.customdircheck, CustomDirCheck, 1.2, AryanPawar)
+MYMOD(net.aryan.gtasa.customdircheck, CustomDirCheck, 1.3, AryanPawar)
 
 #ifndef LOG_TAG
 #define LOG_TAG "CustomDirCheck"
@@ -42,24 +43,31 @@ static constexpr const char* kXkiCustomDir =
     "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/files/custom";
 static constexpr const char* kCustomFailLog =
     "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/files/custom/fail.log";
+static constexpr const char* kSdcardFallbackLog =
+    "/sdcard/custom_fail.log";
 
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<std::string> g_customDffs;
 static std::unordered_set<std::string> g_loggedKeys;
 static bool g_inited = false;
 
+static bool IsValidPtr(const void* p) {
+    uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    return v >= 0x1000u;
+}
+
 template <typename FnPtr>
 static void HookSym(void* sym, FnPtr hookFn, FnPtr* origFn) {
-    if (!sym) return;
+    if (!IsValidPtr(sym)) return;
     void* origVoid = nullptr;
     aml->Hook(sym, reinterpret_cast<void*>(hookFn), &origVoid);
-    if (origFn && origVoid) {
+    if (origFn && IsValidPtr(origVoid)) {
         *origFn = reinterpret_cast<FnPtr>(origVoid);
     }
 }
 
 static std::string ToLower(const char* s) {
-    if (!s) return "";
+    if (!IsValidPtr(s)) return "";
     std::string out(s);
     for (char& c : out) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -96,7 +104,7 @@ static void ScanDirForDff(const std::string& dirPath) {
 
     struct dirent* ent = nullptr;
     while ((ent = readdir(d)) != nullptr) {
-        if (ent->d_name[0] == '.') continue;
+        if (!IsValidPtr(ent->d_name) || ent->d_name[0] == '\0' || ent->d_name[0] == '.') continue;
         if (!EndsWithDff(ent->d_name)) continue;
         std::string stem = StripExtLower(ent->d_name);
         if (!stem.empty()) {
@@ -108,16 +116,19 @@ static void ScanDirForDff(const std::string& dirPath) {
 
 static void WriteCustomLog(const std::string& line) {
     EnsureCustomDir();
-    FILE* fp = std::fopen(kCustomFailLog, "a");
-    if (fp) {
-        std::fprintf(fp, "%s\n", line.c_str());
-        std::fflush(fp);
-        std::fclose(fp);
+    const char* targets[] = { kCustomFailLog, kSdcardFallbackLog };
+    for (const char* path : targets) {
+        FILE* fp = std::fopen(path, "a");
+        if (fp) {
+            std::fprintf(fp, "%s\n", line.c_str());
+            std::fflush(fp);
+            std::fclose(fp);
+        }
     }
 }
 
 static void RecordModelResult(const char* rawName, const char* sourceTag) {
-    if (!rawName || rawName[0] == '\0') return;
+    if (!IsValidPtr(rawName) || rawName[0] == '\0') return;
     std::string stem = StripExtLower(rawName);
     if (stem.empty()) return;
 
@@ -137,13 +148,13 @@ static void RecordModelResult(const char* rawName, const char* sourceTag) {
     pthread_mutex_unlock(&g_mutex);
 }
 
-static void EnsureInit() {
+static void EnsureInit(bool hasFindItem, bool hasReqSpecial) {
     if (g_inited) return;
     pthread_mutex_lock(&g_mutex);
     if (!g_inited) {
         EnsureCustomDir();
 
-        // Scan other/modloader folders first, and scan XkiLoader custom/ directory LAST
+        // Scan other folders first, and scan XkiLoader custom/ directory LAST
         const std::vector<std::string> searchOrder = {
             "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/files/modloader",
             "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/files/other",
@@ -157,11 +168,13 @@ static void EnsureInit() {
             ScanDirForDff(dir);
         }
 
-        WriteCustomLog("=== Session Started ===");
-        char summary[160];
-        std::snprintf(summary, sizeof(summary), "# Indexed .dff count: %zu", g_customDffs.size());
-        WriteCustomLog(summary);
-        CC_LOGI("Ready. Indexed .dff count=%zu | Log=%s", g_customDffs.size(), kCustomFailLog);
+        WriteCustomLog("=== CustomDirCheck v1.3 Started ===");
+        char infoBuf[256];
+        std::snprintf(infoBuf, sizeof(infoBuf),
+                      "# Indexed .dff count: %zu | symFindItem=%d | symReqSpecial=%d",
+                      g_customDffs.size(), hasFindItem ? 1 : 0, hasReqSpecial ? 1 : 0);
+        WriteCustomLog(infoBuf);
+        CC_LOGI("%s", infoBuf);
         g_inited = true;
     }
     pthread_mutex_unlock(&g_mutex);
@@ -169,20 +182,20 @@ static void EnsureInit() {
 
 static DirEntry* Hook_FindItem(void* dir, const char* name, unsigned int* outOffset,
                                unsigned short* outStreamSize, unsigned short* outArchiveSize) {
-    EnsureInit();
+    EnsureInit(true, org_RequestSpecialModel != nullptr);
     DirEntry* res = org_FindItem ? org_FindItem(dir, name, outOffset, outStreamSize, outArchiveSize) : nullptr;
-    if (!res && name && EndsWithDff(name)) {
+    if (!res && IsValidPtr(name) && name[0] != '\0' && EndsWithDff(name)) {
         RecordModelResult(name, "FindItem");
     }
     return res;
 }
 
 static void Hook_RequestSpecialModel(int modelId, const char* name, int flags) {
-    EnsureInit();
+    EnsureInit(org_FindItem != nullptr, true);
     if (org_RequestSpecialModel) {
         org_RequestSpecialModel(modelId, name, flags);
     }
-    if (name && name[0] != '\0') {
+    if (IsValidPtr(name) && name[0] != '\0') {
         RecordModelResult(name, "RequestSpecialModel");
     }
 }
@@ -191,6 +204,7 @@ extern "C" void OnModLoad() {
     logger->SetTag(LOG_TAG);
     void* hGTASA = dlopen("libGTASA.so", RTLD_LAZY);
     if (!hGTASA) {
+        WriteCustomLog("# ERROR: dlopen(libGTASA.so) returned NULL");
         CC_LOGE("dlopen libGTASA.so failed");
         return;
     }
@@ -201,12 +215,12 @@ extern "C" void OnModLoad() {
     }
     void* symReqSpecial = dlsym(hGTASA, "_ZN10CStreaming19RequestSpecialModelEiPKci");
 
-    if (symFindItem) {
+    if (IsValidPtr(symFindItem)) {
         HookSym(symFindItem, Hook_FindItem, &org_FindItem);
     }
-    if (symReqSpecial) {
+    if (IsValidPtr(symReqSpecial)) {
         HookSym(symReqSpecial, Hook_RequestSpecialModel, &org_RequestSpecialModel);
     }
 
-    EnsureInit();
+    EnsureInit(IsValidPtr(symFindItem), IsValidPtr(symReqSpecial));
 }
