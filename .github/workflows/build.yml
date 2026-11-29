@@ -1,0 +1,46 @@
+name: Build LooseLoader
+
+on:
+  push:
+    paths:
+      - 'jni/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Fetch AML SDK headers
+        run: |
+          git clone --depth 1 https://github.com/AndroidModLoader/SAUtils.git /tmp/sautils || true
+          MOD_HDR=$(find /tmp/sautils -name 'amlmod.h' 2>/dev/null | head -n 1)
+          if [ -z "$MOD_HDR" ]; then
+            git clone --depth 1 https://github.com/AndroidModLoader/AndroidModLoader.git /tmp/aml
+            MOD_HDR=$(find /tmp/aml -name 'amlmod.h' 2>/dev/null | head -n 1)
+          fi
+          if [ -z "$MOD_HDR" ]; then
+            echo "ERROR: amlmod.h not found!"
+            exit 1
+          fi
+          mkdir -p jni/mod
+          cp -r "$(dirname "$MOD_HDR")"/* jni/mod/
+
+      - name: Build libLooseLoader.so (armeabi-v7a)
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}}"
+          if [ -z "$NDK_DIR" ] || [ ! -x "$NDK_DIR/ndk-build" ]; then
+            NDK_DIR=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)
+          fi
+          echo "Using NDK: $NDK_DIR"
+          "$NDK_DIR/ndk-build" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+
+      - name: Upload .so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libLooseLoader
+          path: libs/armeabi-v7a/libLooseLoader.so
+          
