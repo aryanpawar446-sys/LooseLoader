@@ -1,0 +1,77 @@
+name: Build LooseLoader
+
+on:
+  push:
+    paths:
+      - 'jni/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Verify jni files
+        shell: bash
+        run: |
+          set -e
+          ls -la jni/
+          test -f jni/Android.mk
+          test -f jni/Application.mk
+          test -f jni/LooseLoader.cpp
+
+      - name: Fetch AML SDK headers
+        shell: bash
+        run: |
+          set -e
+          rm -rf /tmp/aml_sdk jni/mod
+          mkdir -p jni/mod
+
+          git clone --depth 1 https://github.com/AndroidModLoader/SAUtils.git /tmp/aml_sdk/sautils || true
+          MOD_HDR=$(find /tmp/aml_sdk/sautils -name 'amlmod.h' 2>/dev/null | head -n 1 || true)
+
+          if [ -z "$MOD_HDR" ]; then
+            git clone --depth 1 https://github.com/AndroidModLoader/AndroidModLoader.git /tmp/aml_sdk/aml
+            MOD_HDR=$(find /tmp/aml_sdk/aml -name 'amlmod.h' 2>/dev/null | head -n 1 || true)
+          fi
+
+          if [ -z "$MOD_HDR" ]; then
+            echo "ERROR: amlmod.h not found in AML repositories!"
+            exit 1
+          fi
+
+          cp -r "$(dirname "$MOD_HDR")"/* jni/mod/
+          ls -la jni/mod/
+
+      - name: Build libLooseLoader.so (armeabi-v7a)
+        shell: bash
+        run: |
+          set -e
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}}"
+          if [ -z "$NDK_DIR" ] || [ ! -x "$NDK_DIR/ndk-build" ]; then
+            NDK_DIR=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -x "$NDK_DIR/ndk-build" ]; then
+            echo "ERROR: Android NDK with ndk-build not found!"
+            exit 1
+          fi
+
+          echo "Using NDK: $NDK_DIR"
+          "$NDK_DIR/ndk-build" -j"$(nproc)" \
+            NDK_PROJECT_PATH=. \
+            APP_BUILD_SCRIPT=jni/Android.mk \
+            NDK_APPLICATION_MK=jni/Application.mk \
+            APP_ABI=armeabi-v7a \
+            APP_PLATFORM=android-21
+
+          ls -lh libs/armeabi-v7a/libLooseLoader.so
+
+      - name: Upload .so artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libLooseLoader
+          path: libs/armeabi-v7a/libLooseLoader.so
