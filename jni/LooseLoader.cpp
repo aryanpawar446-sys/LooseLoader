@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <string>
@@ -24,9 +25,9 @@ MYMOD(net.aryan.gtasa.looseloader, LooseLoader, 1.0, AryanPawar)
 #define LL_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 struct DirEntry {
-    unsigned int offset;       // In 2048-byte sectors
-    unsigned short streamingSize;// In 2048-byte sectors (0 => not in IMG)
-    unsigned short archiveSize;  // In 2048-byte sectors
+    unsigned int offset;
+    unsigned short streamingSize;
+    unsigned short archiveSize;
     char name[24];
 };
 static_assert(sizeof(DirEntry) == 32, "DirEntry must be 32 bytes");
@@ -46,10 +47,8 @@ struct VirtualFile {
     unsigned int imgHandle;
 };
 
-// GTA SA Android v2.00 (armeabi-v7a) streaming structs & symbols
-constexpr unsigned int STREAM_HANDLE_FLAG = 0x80000000u;
-constexpr unsigned int VIRT_HANDLE_BASE   = 0x80001000u;
-constexpr unsigned int VIRT_SECTOR_BASE   = 0x07F00000u; // ~260 GB sector space (avoids real IMG collision)
+constexpr unsigned int VIRT_HANDLE_BASE = 0x80001000u;
+constexpr unsigned int VIRT_SECTOR_BASE = 0x07F00000u;
 
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<VirtualFile> g_virtFiles;
@@ -63,7 +62,6 @@ static FileImage*    g_ms_pFileImages = nullptr;
 static unsigned int* g_ms_nNumStreamHandles = nullptr;
 static unsigned int* g_ms_pStreamHandles = nullptr;
 
-// Function pointer typedefs
 typedef DirEntry* (*FindItem_t)(void* dir, const char* name, unsigned int* outOffset, unsigned short* outStreamSize, unsigned short* outArchiveSize);
 typedef void (*RequestSpecialModel_t)(int modelId, const char* name, int flags);
 typedef bool (*CdStreamRead_t)(int channel, void* buffer, unsigned int sectorOffset, unsigned int sectorCount);
@@ -73,6 +71,16 @@ static FindItem_t            org_FindItem = nullptr;
 static RequestSpecialModel_t org_RequestSpecialModel = nullptr;
 static CdStreamRead_t          org_CdStreamRead = nullptr;
 static CdStreamGetStatus_t     org_CdStreamGetStatus = nullptr;
+
+template <typename FnPtr>
+static void HookSym(void* sym, FnPtr hookFn, FnPtr* origFn) {
+    if (!sym) return;
+    void* origVoid = nullptr;
+    aml->Hook(sym, reinterpret_cast<void*>(hookFn), &origVoid);
+    if (origFn && origVoid) {
+        *origFn = reinterpret_cast<FnPtr>(origVoid);
+    }
+}
 
 static std::string ToLowerStr(const char* s) {
     if (!s) return "";
@@ -98,20 +106,9 @@ static bool HasDffExt(const char* filename) {
     return lower.compare(lower.size() - 4, 4, ".dff") == 0;
 }
 
-static bool FileExists(const std::string& path) {
-    struct stat st {};
-    return (stat(path.c_str(), &st) == 0) && S_ISREG(st.st_mode);
-}
-
 static bool DirExists(const std::string& path) {
     struct stat st {};
     return (stat(path.c_str(), &st) == 0) && S_ISDIR(st.st_mode);
-}
-
-static void EnsureDir(const std::string& path) {
-    if (!DirExists(path)) {
-        mkdir(path.c_str(), 0777);
-    }
 }
 
 static void AppendFailLog(const char* modelName, const char* reason) {
@@ -162,13 +159,10 @@ static VirtualFile* FindVirtualBySector(unsigned int sectorOffset, unsigned int 
     return nullptr;
 }
 
-static void ScanLooseFolder(const std::string& folderPath) {
+static void ScanLooseFolder(const std::string& folderPath, unsigned int& nextSector, unsigned int& nextHandle) {
     if (!DirExists(folderPath)) return;
     DIR* dir = opendir(folderPath.c_str());
     if (!dir) return;
-
-    unsigned int nextSector = VIRT_SECTOR_BASE;
-    unsigned int nextHandle = VIRT_HANDLE_BASE;
 
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
@@ -181,14 +175,7 @@ static void ScanLooseFolder(const std::string& folderPath) {
             continue;
         }
 
-        int fd = open(fullPath.c_str(), O_RDONLY);
-        if (fd < 0) {
-            LL_LOGW("Could not open loose DFF: %s", fullPath.c_str());
-            continue;
-        }
-
         std::string stem = StripExtLower(ent->d_name);
-        // Avoid duplicate if same stem already added
         bool duplicate = false;
         for (const auto& existing : g_virtFiles) {
             if (existing.stemLower == stem) {
@@ -196,8 +183,11 @@ static void ScanLooseFolder(const std::string& folderPath) {
                 break;
             }
         }
-        if (duplicate) {
-            close(fd);
+        if (duplicate) continue;
+
+        int fd = open(fullPath.c_str(), O_RDONLY);
+        if (fd < 0) {
+            LL_LOGW("Could not open loose DFF: %s", fullPath.c_str());
             continue;
         }
 
@@ -233,7 +223,6 @@ static void RegisterVirtualInStreaming(VirtualFile& vf) {
     if (nFiles == 0 || nFiles >= 65535u) return;
 
     unsigned int slotIdx = nFiles;
-    // Reuse slot if already registered
     if (g_ms_pFileImages[slotIdx - 1].m_nOffset == vf.virtSectorStart) {
         return;
     }
@@ -276,22 +265,19 @@ static void EnsureInitialized() {
     if (!g_initialized) {
         DetectGameBaseDir();
 
-        // Priority scan order: modloader/ first, then other/
-        std::string modloaderDir = g_baseDir + "/modloader";
-        std::string otherDir     = g_baseDir + "/other";
+        unsigned int nextSector = VIRT_SECTOR_BASE;
+        unsigned int nextHandle = VIRT_HANDLE_BASE;
 
-        ScanLooseFolder(modloaderDir);
-        ScanLooseFolder(otherDir);
+        ScanLooseFolder(g_baseDir + "/modloader", nextSector, nextHandle);
+        ScanLooseFolder(g_baseDir + "/other", nextSector, nextHandle);
 
-        // Also check parent com.rockstargames.gtasa/modloader if present
         size_t pos = g_baseDir.rfind("/files");
         if (pos != std::string::npos) {
             std::string pkgRoot = g_baseDir.substr(0, pos);
-            ScanLooseFolder(pkgRoot + "/modloader");
-            ScanLooseFolder(pkgRoot + "/other");
+            ScanLooseFolder(pkgRoot + "/modloader", nextSector, nextHandle);
+            ScanLooseFolder(pkgRoot + "/other", nextSector, nextHandle);
         }
 
-        // Write/reset header on init
         FILE* fp = std::fopen(g_failLogPath.c_str(), "w");
         if (fp) {
             std::fprintf(fp, "# LooseLoader Missing Model Log (Base: %s)\n", g_baseDir.c_str());
@@ -306,7 +292,6 @@ static void EnsureInitialized() {
     pthread_mutex_unlock(&g_mutex);
 }
 
-// Hook 1: CDirectory::FindItem
 static DirEntry* Hook_FindItem(void* dir, const char* name, unsigned int* outOffset,
                                unsigned short* outStreamSize, unsigned short* outArchiveSize) {
     EnsureInitialized();
@@ -327,7 +312,7 @@ static DirEntry* Hook_FindItem(void* dir, const char* name, unsigned int* outOff
             pthread_mutex_unlock(&g_mutex);
 
             LL_LOGI("Served '%s' from loose file: %s", name, vf->hostPath.c_str());
-            return reinterpret_cast<DirEntry*>(0x1); // Non-null sentinel indicating entry found
+            return reinterpret_cast<DirEntry*>(0x1);
         }
         pthread_mutex_unlock(&g_mutex);
 
@@ -339,7 +324,6 @@ static DirEntry* Hook_FindItem(void* dir, const char* name, unsigned int* outOff
     return nullptr;
 }
 
-// Hook 2: CStreaming::RequestSpecialModel (catches missing special/mission characters)
 static void Hook_RequestSpecialModel(int modelId, const char* name, int flags) {
     EnsureInitialized();
 
@@ -358,7 +342,6 @@ static void Hook_RequestSpecialModel(int modelId, const char* name, int flags) {
     }
 }
 
-// Hook 3: CdStreamRead (reads actual bytes from loose .dff file instead of IMG archive)
 static bool Hook_CdStreamRead(int channel, void* buffer, unsigned int sectorOffset, unsigned int sectorCount) {
     if (buffer && sectorCount > 0) {
         pthread_mutex_lock(&g_mutex);
@@ -393,7 +376,6 @@ static bool Hook_CdStreamRead(int channel, void* buffer, unsigned int sectorOffs
     return org_CdStreamRead ? org_CdStreamRead(channel, buffer, sectorOffset, sectorCount) : false;
 }
 
-// Hook 4: CdStreamGetStatus (returns 0 = ready/complete for virtual sector reads)
 static int Hook_CdStreamGetStatus(int channel) {
     (void)channel;
     if (org_CdStreamGetStatus) {
@@ -412,11 +394,10 @@ extern "C" void OnModLoad() {
         return;
     }
 
-    // Resolve streaming tables (GTA SA Android v2.00 mangled / standard symbols)
-    g_ms_nNoOfFiles       = reinterpret_cast<unsigned int*>(dlsym(hGTASA, "_ZN10CStreaming12ms_nNoOfFilesE"));
-    g_ms_pFileImages      = reinterpret_cast<FileImage*>(dlsym(hGTASA, "_ZN10CStreaming13ms_pFileImagesE"));
-    g_ms_nNumStreamHandles= reinterpret_cast<unsigned int*>(dlsym(hGTASA, "_ZN10CStreaming18ms_nNumStreamHandlesE"));
-    g_ms_pStreamHandles   = reinterpret_cast<unsigned int*>(dlsym(hGTASA, "_ZN10CStreaming15ms_pStreamHandlesE"));
+    g_ms_nNoOfFiles        = reinterpret_cast<unsigned int*>(dlsym(hGTASA, "_ZN10CStreaming12ms_nNoOfFilesE"));
+    g_ms_pFileImages       = reinterpret_cast<FileImage*>(dlsym(hGTASA, "_ZN10CStreaming13ms_pFileImagesE"));
+    g_ms_nNumStreamHandles = reinterpret_cast<unsigned int*>(dlsym(hGTASA, "_ZN10CStreaming18ms_nNumStreamHandlesE"));
+    g_ms_pStreamHandles    = reinterpret_cast<unsigned int*>(dlsym(hGTASA, "_ZN10CStreaming15ms_pStreamHandlesE"));
 
     void* symFindItem = dlsym(hGTASA, "_ZN10CDirectory8FindItemEPKcPjPtS2_");
     if (!symFindItem) {
@@ -428,28 +409,28 @@ extern "C" void OnModLoad() {
     void* symCdStatus   = dlsym(hGTASA, "_Z17CdStreamGetStatusj");
 
     if (symFindItem) {
-        aml->Hook((uintptr_t)symFindItem, (uintptr_t)Hook_FindItem, (uintptr_t*)&org_FindItem);
+        HookSym(symFindItem, Hook_FindItem, &org_FindItem);
         LL_LOGI("Hooked CDirectory::FindItem");
     } else {
         LL_LOGW("CDirectory::FindItem symbol not found");
     }
 
     if (symReqSpecial) {
-        aml->Hook((uintptr_t)symReqSpecial, (uintptr_t)Hook_RequestSpecialModel, (uintptr_t*)&org_RequestSpecialModel);
+        HookSym(symReqSpecial, Hook_RequestSpecialModel, &org_RequestSpecialModel);
         LL_LOGI("Hooked CStreaming::RequestSpecialModel");
     } else {
         LL_LOGW("CStreaming::RequestSpecialModel symbol not found");
     }
 
     if (symCdRead && g_ms_nNoOfFiles && g_ms_pFileImages && g_ms_nNumStreamHandles && g_ms_pStreamHandles) {
-        aml->Hook((uintptr_t)symCdRead, (uintptr_t)Hook_CdStreamRead, (uintptr_t*)&org_CdStreamRead);
+        HookSym(symCdRead, Hook_CdStreamRead, &org_CdStreamRead);
         LL_LOGI("Hooked CdStreamRead + virtual streaming table ready");
     } else {
         LL_LOGW("CdStreamRead or streaming tables missing (fail.log & special hook still active)");
     }
 
     if (symCdStatus) {
-        aml->Hook((uintptr_t)symCdStatus, (uintptr_t)Hook_CdStreamGetStatus, (uintptr_t*)&org_CdStreamGetStatus);
+        HookSym(symCdStatus, Hook_CdStreamGetStatus, &org_CdStreamGetStatus);
     }
 
     EnsureInitialized();
